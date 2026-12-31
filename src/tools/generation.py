@@ -1,7 +1,7 @@
 """
-Phase 2 MCP tools — Gemini-backed content generation.
+Phase 2 MCP tools — OpenRouter-backed content generation.
 
-Pipeline A: generate_explanation — RAG + Gemini Flash explanation
+Pipeline A: generate_explanation — RAG + LLM_MODEL_FAST explanation
 Pipeline B: generate_question   — structured question generation
 """
 
@@ -11,12 +11,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from google import genai
-from google.genai import types as genai_types
-from config import GEMINI_MODEL_FAST, GOOGLE_API_KEY
+from config import LLM_MODEL_FAST
+from llm import generate, generate_stream
+from tools import eval_source, hf_source
 from tools.database import search_content
 
-_client = genai.Client(api_key=GOOGLE_API_KEY)
 
 
 # ── Pedagogical stage config (NCF 2023 / NEP 2020 5+3+3+4) ───────────────────
@@ -140,20 +139,16 @@ def generate_explanation(
         return {
             "topic": topic, "grade": grade, "subject": subject, "language": language,
             "explanation": "No relevant content found. Run pipeline.py to populate the database.",
-            "source_chunks": [], "model_used": GEMINI_MODEL_FAST,
+            "source_chunks": [], "model_used": LLM_MODEL_FAST,
             "stage": _stage_config(grade)["stage"],
         }
 
     rag_text = "\n\n---\n\n".join(c["text"] for c in chunks)
     prompt = _explanation_prompt(grade, subject, topic, rag_text, language)
 
-    resp = _client.models.generate_content(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(temperature=0.4),
-    )
+    resp_text = generate(prompt, temperature=0.2)
 
-    visuals = _build_visuals(topic, subject, grade, resp.text)
+    visuals = _build_visuals(topic, subject, grade, resp_text)
 
     return {
         "topic":         topic,
@@ -161,9 +156,9 @@ def generate_explanation(
         "subject":       subject,
         "language":      language,
         "stage":         _stage_config(grade)["stage"],
-        "explanation":   resp.text,
+        "explanation":   resp_text,
         "source_chunks": [f"{c['source_file']}[{c['chunk_index']}]" for c in chunks],
-        "model_used":    GEMINI_MODEL_FAST,
+        "model_used":    LLM_MODEL_FAST,
         "visuals":       visuals,
     }
 
@@ -262,19 +257,12 @@ def generate_question(
         distractor_note, rag_text,
     )
 
-    resp = _client.models.generate_content(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            temperature=0.2,
-            response_mime_type="application/json",
-        ),
-    )
+    resp_text = generate(prompt, temperature=0.2)
 
     try:
-        return json.loads(resp.text)
+        return json.loads(resp_text)
     except json.JSONDecodeError:
-        return {"error": "Failed to parse structured output", "raw": resp.text}
+        return {"error": "Failed to parse structured output", "raw": resp_text}
 
 
 # ── Visual explanation engine ─────────────────────────────────────────────────
@@ -406,17 +394,10 @@ def _generate_concept_map(topic: str, subject: str, grade: int, explanation: str
         f"Forbidden IDs: graph, end, style, subgraph, classDef, linkStyle."
     )
 
-    resp = _client.models.generate_content(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            temperature=0.3,
-            response_mime_type="application/json",
-        ),
-    )
+    resp_text = generate(prompt, temperature=0.2)
 
     try:
-        data = json.loads(resp.text)
+        data = json.loads(resp_text)
         if data.get("mermaid") and data.get("nodes"):
             return {
                 "mermaid": data["mermaid"],
@@ -468,17 +449,10 @@ def _generate_process_flow(topic: str, subject: str, grade: int, explanation: st
         f"  caption: one sentence describing what this flow shows"
     )
 
-    resp = _client.models.generate_content(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            temperature=0.3,
-            response_mime_type="application/json",
-        ),
-    )
+    resp_text = generate(prompt, temperature=0.2)
 
     try:
-        data = json.loads(resp.text)
+        data = json.loads(resp_text)
         if data.get("mermaid") and data.get("steps"):
             return {
                 "mermaid": data["mermaid"],
@@ -513,12 +487,27 @@ def stream_explanation(
     subject: str,
     topic: str,
     language: str = "en",
+    source: str = "ncert",
 ):
-    """Generator: yields (text_chunk, meta) where meta is sent once at the end."""
-    chunks = search_content(query=topic, grade=grade, subject=subject, top_k=4)
+    """Generator: yields (text_chunk, meta) where meta is sent once at the end.
+
+    source="ncert" (default) grounds on the embedded NCERT content.
+    source="hf" grounds on the KadamParth Hugging Face dataset for that
+    grade and subject (generated text, not NCERT; see tools.hf_source).
+    source="hf_ncert_social_studies_8th" grounds on the evaluation sample
+    (generated Q&A, not NCERT text; Grade 8 Social Studies only).
+    """
+    if source == eval_source.SOURCE_ID:
+        chunks = eval_source.search(query=topic, grade=grade, subject=subject, top_k=4)
+    elif source == hf_source.SOURCE_ID:
+        chunks = hf_source.search(query=topic, grade=grade, subject=subject, top_k=4)
+    elif source == "ncert":
+        chunks = search_content(query=topic, grade=grade, subject=subject, top_k=4)
+    else:
+        raise ValueError(f"Unknown source: {source}")
 
     if not chunks:
-        yield ("No relevant content found. Run pipeline.py to populate the database.", None)
+        yield ("No relevant content found for this topic in the selected source.", None)
         return
 
     rag_text = "\n\n---\n\n".join(c["text"] for c in chunks)
@@ -526,20 +515,16 @@ def stream_explanation(
     source_chunks = [f"{c['source_file']}[{c['chunk_index']}]" for c in chunks]
 
     full_text = ""
-    for chunk in _client.models.generate_content_stream(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(temperature=0.4),
-    ):
-        if chunk.text:
-            full_text += chunk.text
-            yield (chunk.text, None)
+    for piece in generate_stream(prompt, temperature=0.2):
+        full_text += piece
+        yield (piece, None)
 
     visuals = _build_visuals(topic, subject, grade, full_text)
 
     yield ("", {
         "source_chunks": source_chunks,
-        "model_used":    GEMINI_MODEL_FAST,
+        "grounding":     source,
+        "model_used":    LLM_MODEL_FAST,
         "stage":         _stage_config(grade)["stage"],
         "visuals":       visuals,
     })
@@ -576,17 +561,9 @@ def stream_question(
     )
 
     raw = ""
-    for chunk in _client.models.generate_content_stream(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            temperature=0.2,
-            response_mime_type="application/json",
-        ),
-    ):
-        if chunk.text:
-            raw += chunk.text
-            yield (chunk.text, None)
+    for piece in generate_stream(prompt, temperature=0.2):
+        raw += piece
+        yield (piece, None)
 
     try:
         yield ("", json.loads(raw))

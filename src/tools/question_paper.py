@@ -20,13 +20,11 @@ from datetime import datetime
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from google import genai
-from google.genai import types as genai_types
-from config import GEMINI_MODEL_FAST, GOOGLE_API_KEY
+from config import LLM_MODEL_FAST
+from llm import generate
 from db import get_db, init_db
 from tools.database import search_content
 
-_client = genai.Client(api_key=GOOGLE_API_KEY)
 
 
 # ── Exam type templates ───────────────────────────────────────────────────────
@@ -177,7 +175,7 @@ def _generate_one(
     grade: int, subject: str, chapter: int | None, topic: str,
     question_type: str, bloom_level: str, difficulty: str, marks: int,
 ) -> dict:
-    """Generate one question via Gemini, store in bank, return it."""
+    """Generate one question via the LLM, store in bank, return it."""
     chunks = search_content(
         query=topic, grade=grade, subject=subject,
         bloom_level=bloom_level, top_k=3,
@@ -226,19 +224,12 @@ def _generate_one(
         f"For case_study type, also include a 'case_passage' field (string, 80-120 words)."
     )
 
-    resp = _client.models.generate_content(
-        model=GEMINI_MODEL_FAST,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            temperature=0.2,
-            response_mime_type="application/json",
-        ),
-    )
+    resp_text = generate(prompt, temperature=0.2)
 
     try:
-        data = json.loads(resp.text)
+        data = json.loads(resp_text)
     except json.JSONDecodeError:
-        data = {"question": resp.text, "answer": "", "marking_scheme": [], "distractors": []}
+        data = {"question": resp_text, "answer": "", "marking_scheme": [], "distractors": []}
 
     q = {
         "grade":         grade,

@@ -16,10 +16,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+from auth import get_current_user
+from config import API_DOCS_ENABLED
 
 from tools.filesystem import (
     get_chapter,
@@ -33,10 +36,17 @@ from tools.generation import stream_explanation, stream_question
 from tools.graph import get_learning_path, get_prerequisites
 from tools.question_paper import EXAM_TEMPLATES, generate_question_paper
 
+# Every route requires a valid Supabase bearer token (router-level dependency).
+# The interactive docs pages are off unless API_DOCS_ENABLED is set, because
+# the schema would otherwise be readable without authentication.
 app = FastAPI(
     title="CBSE Ed-Tech Content API",
     description="NCERT-grounded content platform: search, explain, question generation, curriculum graph.",
     version="1.0.0",
+    dependencies=[Depends(get_current_user)],
+    docs_url="/docs" if API_DOCS_ENABLED else None,
+    redoc_url="/redoc" if API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if API_DOCS_ENABLED else None,
 )
 
 app.add_middleware(
@@ -81,7 +91,7 @@ def root():
                 ],
             },
             "GENERATION": {
-                "description": "RAG-grounded explanation and question generation via Gemini (SSE streaming).",
+                "description": "RAG-grounded explanation and question generation via OpenRouter (SSE streaming).",
                 "endpoints": [
                     "POST /explain          — stream explanation  {grade, subject, topic, language='en'|'hi'}",
                     "POST /question         — stream question     {grade, subject, topic, bloom_level, difficulty, question_type, marks}",
@@ -195,12 +205,13 @@ class ExplainRequest(BaseModel):
     subject:  str
     topic:    str
     language: str = "en"
+    source:   str = "ncert"  # or "hf" (Hugging Face datasets, generated text, not NCERT)
 
 
 @app.post("/explain", tags=["generation"])
 def api_generate_explanation(body: ExplainRequest):
     """
-    Stream a RAG-grounded explanation of a CBSE topic using Gemini (SSE).
+    Stream a RAG-grounded explanation of a CBSE topic using OpenRouter (SSE).
     Each SSE event is one of:
       data: {"type": "chunk", "text": "..."}
       data: {"type": "done",  "source_chunks": [...], "model_used": "..."}
@@ -210,7 +221,7 @@ def api_generate_explanation(body: ExplainRequest):
     def event_stream():
         for text, meta in stream_explanation(
             grade=body.grade, subject=body.subject,
-            topic=body.topic, language=body.language,
+            topic=body.topic, language=body.language, source=body.source,
         ):
             if meta is None:
                 yield f"data: {json.dumps({'type': 'chunk', 'text': text})}\n\n"
@@ -252,6 +263,50 @@ def api_generate_question(body: QuestionRequest):
                 yield f"data: {json.dumps({'type': 'chunk', 'text': text})}\n\n"
             else:
                 yield f"data: {json.dumps({'type': 'done', **meta})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+
+# ── Tutor Q&A (LangGraph flow, streamed) ─────────────────────────────────────
+
+class AnswerRequest(BaseModel):
+    question:     str
+    subject:      str
+    course:       str = "cbse"
+    grade:        int | None = None
+    fallback:     str = "llm"        # "llm" or "none"
+    resource_url: str | None = None  # optional https URL of a student image or PDF
+
+
+@app.post("/answer", tags=["generation"])
+def api_answer(body: AnswerRequest):
+    """
+    Answer a student question for a course, streamed (SSE).
+    Each SSE event is one of:
+      data: {"type": "chunk", "text": "..."}
+      data: {"type": "done", "answered": ..., "answer": ..., "source": ..., "label": ..., "sources": [...], ...}
+      data: {"type": "error", "message": "..."}   (invalid course or grade)
+    resource_url is fetched by the server (https only, public hosts, size-limited).
+    source: ncert_index | llm_general | none. Show `label` with every answer.
+    """
+    from tools.resource_fetch import ResourceError, fetch_resource
+    from tools.tutor_graph import stream_tutor
+
+    attachment = None
+    if body.resource_url:
+        try:
+            attachment = fetch_resource(body.resource_url)
+        except ResourceError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    def event_stream():
+        try:
+            for event in stream_tutor(body.question, body.grade, body.subject, course=body.course,
+                                      fallback=body.fallback, attachment=attachment):
+                yield f"data: {json.dumps(event)}\n\n"
+        except ValueError as e:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 

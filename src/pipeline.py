@@ -1,15 +1,19 @@
 """
-Phase 2 pipeline: text_cache → chunk → tag (Gemini Flash) → embed → SQLite + Qdrant.
+Content pipeline: Source → chunk → tag (optional, LLM) → embed → SQLite (content, sqlite-vec, FTS5).
+
+Sources are pluggable (see src/ingestion/). Each Document carries its course,
+so NCERT, Hugging Face datasets, question banks and exam prep can share one store.
 
 Usage:
-  python pipeline.py                     # process all cached chapters
-  python pipeline.py --grades 7 8        # limit to specific grades
-  python pipeline.py --subject Science   # limit to subject
-  python pipeline.py --limit 3           # max chapters (for testing)
+  python pipeline.py                                  # NCERT text cache (default)
+  python pipeline.py --sources ncert_text --grades 7 8
+  python pipeline.py --sources hf_dataset --subject "Social Studies"
+  python pipeline.py --sources ncert_text --limit 3   # testing
 
-Cost: stays within Gemini free tier for local dev.
-  text-embedding-004 : 1500 req/day, 100 RPM  (free)
-  gemini-2.0-flash   : 1500 req/day, 1M tok/day (free)
+New sources that need settings (e.g. a question SQLite database) are built in
+code and passed to run_pipeline(), see ingestion/sqlite_questions.py.
+
+Cost: all calls go through OpenRouter; check per-model prices before a full run.
 """
 
 import argparse
@@ -19,47 +23,21 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Iterable
 
-from google import genai
-from google.genai import types as genai_types
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config import GEMINI_EMBED, GEMINI_MODEL, GOOGLE_API_KEY, PROCESSED
-from db import COLLECTION_NAME, get_db, get_qdrant, init_db
+from config import LLM_MODEL_TAG
+from llm import embed_one, generate
+from db import get_db, init_db, load_vec
+from ingestion.base import Document, Source
+from ingestion.ncert_text import CODE_TO_BOOK, parse_cache_filename  # noqa: F401 (re-exported)
+from ingestion.registry import get_source
 
-_client = genai.Client(api_key=GOOGLE_API_KEY)
 console = Console()
-
-TEXT_CACHE_DIR = PROCESSED / "text_cache"
-
-# Reverse map: book_code → (grade, subject)
-CODE_TO_BOOK: dict[str, tuple[int, str]] = {
-    "gemh1": (7,  "Mathematics"),   "gesc1": (7,  "Science"),
-    "gess1": (7,  "Geography"),     "gess2": (7,  "History"),
-    "gess3": (7,  "Civics"),
-    "hemh1": (8,  "Mathematics"),   "hesc1": (8,  "Science"),
-    "hess2": (8,  "Geography"),     "hess3": (8,  "History"),
-    "hess4": (8,  "Civics"),
-    "iemh1": (9,  "Mathematics"),   "iesc1": (9,  "Science"),
-    "iess1": (9,  "Geography"),     "iess2": (9,  "History"),
-    "iess3": (9,  "Civics"),        "iess4": (9,  "Economics"),
-    "jemh1": (10, "Mathematics"),   "jesc1": (10, "Science"),
-    "jess1": (10, "Geography"),     "jess2": (10, "History"),
-    "jess3": (10, "Civics"),        "jess4": (10, "Economics"),
-    "kemh1": (11, "Mathematics"),   "keph1": (11, "Physics_1"),
-    "keph2": (11, "Physics_2"),     "kech1": (11, "Chemistry_1"),
-    "kech2": (11, "Chemistry_2"),   "kebo1": (11, "Biology"),
-    "kehs1": (11, "History"),       "kehp1": (11, "Geography_1"),
-    "kecs1": (11, "Civics"),
-    "lemh1": (12, "Mathematics_1"), "lemh2": (12, "Mathematics_2"),
-    "leph1": (12, "Physics_1"),     "leph2": (12, "Physics_2"),
-    "lech1": (12, "Chemistry_1"),   "lech2": (12, "Chemistry_2"),
-    "lebo1": (12, "Biology"),       "lehs1": (12, "History"),
-    "lecs1": (12, "Civics"),
-}
 
 
 # ── Chunking ──────────────────────────────────────────────────────────────────
@@ -111,12 +89,15 @@ def _call_with_retry(fn, max_retries: int = 4):
                 raise
 
 
-def tag_chunks(chunks: list[str], grade: int, subject: str) -> list[dict]:
-    """Tag a batch of chunks using Gemini 2.5 Pro (JSON output, thinking disabled for speed)."""
+def tag_chunks(chunks: list[str], level: str, subject: str) -> list[dict]:
+    """Tag a batch of chunks using the LLM (JSON output).
+
+    level is free text: a grade ("8"), an exam ("JEE Main"), or any audience label.
+    """
     numbered = "\n\n".join(f"[{i+1}] {c[:600]}" for i, c in enumerate(chunks))
     prompt = (
-        f"Grade: {grade}, Subject: {subject}\n\n"
-        f"For each numbered chunk of NCERT text, return a JSON array with one object per chunk.\n"
+        f"Level: {level}, Subject: {subject}\n\n"
+        f"For each numbered chunk of study material, return a JSON array with one object per chunk.\n"
         f"Each object must have:\n"
         f"  bloom_level: one of remember|understand|apply|analyse|evaluate|create\n"
         f"  topic: the concept covered (5-10 words)\n"
@@ -125,15 +106,10 @@ def tag_chunks(chunks: list[str], grade: int, subject: str) -> list[dict]:
         f"Return ONLY a JSON array, no explanation."
     )
     try:
-        resp = _call_with_retry(lambda: _client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=genai_types.GenerateContentConfig(
-                temperature=1,  # required when thinking is active
-                response_mime_type="application/json",
-            ),
+        resp_text = _call_with_retry(lambda: generate(
+            prompt, model=LLM_MODEL_TAG, temperature=0.2, json_mode=True,
         ))
-        tags = json.loads(resp.text)
+        tags = json.loads(resp_text)
         if isinstance(tags, dict):
             tags = next(iter(tags.values())) if tags else []
         if not isinstance(tags, list):
@@ -148,188 +124,149 @@ def tag_chunks(chunks: list[str], grade: int, subject: str) -> list[dict]:
 
 # ── Embedding ─────────────────────────────────────────────────────────────────
 
+def _serialize(vec: list[float]) -> bytes:
+    import struct
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
 def embed_text(text: str) -> list[float]:
-    result = _call_with_retry(lambda: _client.models.embed_content(
-        model=GEMINI_EMBED,
-        contents=text,
-        config=genai_types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
-    ))
-    return result.embeddings[0].values
+    return _call_with_retry(lambda: embed_one(text))
 
 
-# ── Per-file processing ───────────────────────────────────────────────────────
+# ── Per-document processing ───────────────────────────────────────────────────
 
-def parse_cache_filename(stem: str) -> "tuple[str, int] | None":
-    """'gesc101' → ('gesc1', 1). Returns None if unrecognised."""
-    if len(stem) < 7:
-        return None
-    code = stem[:5]
-    try:
-        chapter = int(stem[5:])
-    except ValueError:
-        return None
-    return (code, chapter) if code in CODE_TO_BOOK else None
+def stored_source_id(doc: Document) -> str:
+    """Globally unique id stored in content_chunks.source_file.
+
+    NCERT keeps its plain filename so existing rows still match. Other courses
+    are prefixed with their course name, so ids from different sources cannot
+    collide under the UNIQUE(source_file, chunk_index) constraint.
+    """
+    return doc.source_file if doc.course == "ncert" else f"{doc.course}:{doc.source_file}"
 
 
-def already_processed(source_file: str) -> bool:
+def already_processed(source_id: str) -> bool:
     with get_db() as conn:
         row = conn.execute(
             "SELECT COUNT(*) FROM content_chunks WHERE source_file = ?",
-            (source_file,),
+            (source_id,),
         ).fetchone()
         return row[0] > 0
 
 
-def process_file(txt_path: Path, qclient) -> int:
-    """Chunk, tag, embed and store one chapter. Returns chunk count."""
-    parsed = parse_cache_filename(txt_path.stem)
-    if not parsed:
-        return 0
-    code, chapter = parsed
-    grade, subject = CODE_TO_BOOK[code]
-    source_file = txt_path.name
-
-    if already_processed(source_file):
+def process_document(doc: Document) -> int:
+    """Chunk, tag (if requested), embed and store one document. Returns chunk count."""
+    source_id = stored_source_id(doc)
+    if already_processed(source_id):
         return 0
 
-    text = txt_path.read_text(encoding="utf-8")
-    chunks = chunk_text(text)
+    chunks = chunk_text(doc.text)
+    if not chunks and doc.text.strip():
+        # chunk_text drops fragments under 50 chars; short items (question-bank rows)
+        # must still be stored, as one chunk.
+        chunks = [doc.text.strip()]
     if not chunks:
         return 0
 
-    # Tag in batches of 5 to reduce API calls
-    tags: list[dict] = []
-    for i in range(0, len(chunks), 5):
-        batch = chunks[i : i + 5]
-        tags.extend(tag_chunks(batch, grade, subject))
-        time.sleep(1.5)  # stay inside 60 RPM free-tier limit
+    if doc.tag:
+        tags: list[dict] = []
+        for i in range(0, len(chunks), 5):  # batches of 5 to reduce API calls
+            tags.extend(tag_chunks(chunks[i : i + 5], doc.level or str(doc.grade), doc.subject))
+            time.sleep(1.5)  # stay inside 60 RPM free-tier limit
+    else:
+        fallback = {"bloom_level": "understand", "topic": doc.topic or "General content", "difficulty": "medium"}
+        tags = [dict(fallback) for _ in chunks]
 
-    # Embed + collect rows
-    from qdrant_client.models import PointStruct
-
-    rows = []
-    points = []
-    for idx, (chunk_str, tag) in enumerate(zip(chunks, tags)):
-        try:
-            embedding = embed_text(chunk_str)
-            time.sleep(0.7)  # ~85 RPM, inside 100 RPM limit
-        except Exception as e:
-            console.print(f"[yellow]  Embed failed chunk {idx}: {e}[/yellow]")
-            continue
-
-        qdrant_id = str(uuid.uuid4())
-        rows.append((
-            source_file, grade, subject, chapter, idx,
-            chunk_str,
-            tag.get("bloom_level", "understand"),
-            tag.get("topic", ""),
-            tag.get("difficulty", "medium"),
-            qdrant_id,
-        ))
-        points.append(PointStruct(
-            id=qdrant_id,
-            vector=embedding,
-            payload={
-                "source_file": source_file,
-                "grade":        grade,
-                "subject":      subject,
-                "chapter":      chapter,
-                "chunk_index":  idx,
-                "bloom_level":  tag.get("bloom_level", "understand"),
-                "topic":        tag.get("topic", ""),
-                "difficulty":   tag.get("difficulty", "medium"),
-                "text":         chunk_str[:500],
-            },
-        ))
-
-    if not rows:
-        return 0
-
+    stored = 0
     with get_db() as conn:
-        conn.executemany(
-            """INSERT OR IGNORE INTO content_chunks
-               (source_file, grade, subject, chapter, chunk_index,
-                text, bloom_level, topic, difficulty, qdrant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            rows,
-        )
+        for idx, (chunk_str, tag) in enumerate(zip(chunks, tags)):
+            try:
+                embedding = embed_text(chunk_str)
+                time.sleep(0.7)  # ~85 RPM, inside 100 RPM limit
+            except Exception as e:
+                console.print(f"[yellow]  Embed failed chunk {idx}: {e}[/yellow]")
+                continue
 
-    qclient.upsert(collection_name=COLLECTION_NAME, points=points)
-    return len(rows)
+            bloom = tag.get("bloom_level", "understand")
+            topic = tag.get("topic", "")
+            difficulty = tag.get("difficulty", "medium")
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO content_chunks
+                   (source_file, course, level, grade, subject, chapter, chunk_index,
+                    text, bloom_level, topic, difficulty)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (source_id, doc.course, doc.level, doc.grade, doc.subject, doc.chapter, idx,
+                 chunk_str, bloom, topic, difficulty),
+            )
+            if cur.rowcount == 0:
+                continue  # already stored
+            rowid = cur.lastrowid
+            conn.execute(
+                "INSERT INTO content_vec(rowid, embedding, course, subject, grade, bloom_level) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (rowid, _serialize(embedding), doc.course, doc.subject, doc.grade, bloom),
+            )
+            conn.execute("INSERT INTO content_fts(rowid, text, topic) VALUES (?, ?, ?)",
+                         (rowid, chunk_str, topic))
+            stored += 1
+    return stored
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def run_pipeline(
-    grades: "list[int] | None" = None,
-    subjects: "list[str] | None" = None,
-    limit: "int | None" = None,
-) -> None:
+def run_pipeline(sources: "Iterable[Source | str]", limit: "int | None" = None, **filters) -> None:
+    """Run every source through the pipeline.
+
+    sources: Source instances, or registry names for sources needing no settings.
+    filters: passed to each source's iter_documents (e.g. grades=, subjects=).
+    """
     init_db()
-    qclient = get_qdrant()
 
-    txt_files = sorted(TEXT_CACHE_DIR.glob("*.txt"))
-    if not txt_files:
-        console.print("[red]No text cache files found. Run ingest.py first.[/red]")
-        qclient.close()
-        return
-
-    if grades or subjects:
-        filtered = []
-        for f in txt_files:
-            parsed = parse_cache_filename(f.stem)
-            if not parsed:
-                continue
-            code, _ = parsed
-            g, s = CODE_TO_BOOK[code]
-            if grades and g not in grades:
-                continue
-            if subjects and s.lower() not in [x.lower() for x in subjects]:
-                continue
-            filtered.append(f)
-        txt_files = filtered
-
-    if limit:
-        txt_files = txt_files[:limit]
+    resolved = [get_source(s) if isinstance(s, str) else s for s in sources]
 
     total_chunks = 0
     skipped = 0
+    seen = 0
 
+    # Streamed, not loaded up front: question banks can be large.
     with Progress(
         SpinnerColumn(), TextColumn("{task.description}"),
         BarColumn(), TaskProgressColumn(), console=console
     ) as progress:
-        task = progress.add_task("Processing...", total=len(txt_files))
-        for txt_path in txt_files:
-            parsed = parse_cache_filename(txt_path.stem)
-            if parsed:
-                code, ch = parsed
-                g, s = CODE_TO_BOOK[code]
-                desc = f"[cyan]Grade {g} {s} ch{ch:02d}[/cyan]"
-            else:
-                desc = f"[dim]{txt_path.name}[/dim]"
-            progress.update(task, description=desc)
-
-            if already_processed(txt_path.name):
-                skipped += 1
+        task = progress.add_task("Processing...", total=None)
+        for src in resolved:
+            for doc in src.iter_documents(limit=limit, **filters):
+                seen += 1
+                progress.update(task, description=f"[cyan]{doc.course} {doc.level} {doc.subject}[/cyan]")
+                if already_processed(stored_source_id(doc)):
+                    skipped += 1
+                else:
+                    total_chunks += process_document(doc)
+                if limit and seen >= limit:
+                    break
                 progress.advance(task)
-                continue
+            if limit and seen >= limit:
+                break
 
-            n = process_file(txt_path, qclient)
-            total_chunks += n
-            progress.advance(task)
-
-    qclient.close()
+    if seen == 0:
+        console.print("[red]No documents found for the given sources and filters.[/red]")
     console.print(
         f"\n[green]Done.[/green] "
-        f"{total_chunks} chunks stored, {skipped} files skipped (already processed)."
+        f"{total_chunks} chunks stored, {skipped} documents skipped (already processed)."
     )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Phase 2: chunk → tag → embed → store")
+    parser = argparse.ArgumentParser(description="Content pipeline: source → chunk → tag → embed → store")
+    parser.add_argument("--sources", nargs="+", default=["ncert_text"],
+                        help="Registry source names (default: ncert_text)")
     parser.add_argument("--grades", nargs="+", type=int, help="Limit to these grade numbers")
     parser.add_argument("--subject", nargs="+", help="Limit to these subjects")
-    parser.add_argument("--limit", type=int, help="Max chapters to process (useful for testing)")
+    parser.add_argument("--limit", type=int, help="Max documents to process (useful for testing)")
     args = parser.parse_args()
-    run_pipeline(grades=args.grades, subjects=args.subject, limit=args.limit)
+    filters = {}
+    if args.grades:
+        filters["grades"] = args.grades
+    if args.subject:
+        filters["subjects"] = args.subject
+    run_pipeline(args.sources, limit=args.limit, **filters)

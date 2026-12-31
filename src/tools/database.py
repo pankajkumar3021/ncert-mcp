@@ -1,29 +1,43 @@
 """
-Phase 2 MCP tools — SQLite + Qdrant-backed semantic search.
+Phase 2 MCP tools — hybrid search over SQLite (sqlite-vec vectors + FTS5 keywords).
 
 Requires pipeline.py to have been run first to populate the database.
 """
 
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from google import genai
-from google.genai import types as genai_types
-from config import GEMINI_EMBED, GOOGLE_API_KEY
-from db import COLLECTION_NAME, get_db, get_qdrant
+from llm import embed_one
+from db import get_db, load_vec
 
-_client = genai.Client(api_key=GOOGLE_API_KEY)
+RRF_K = 60
+CANDIDATES = 50
 
 
 def _embed_query(text: str) -> list[float]:
-    result = _client.models.embed_content(
-        model=GEMINI_EMBED,
-        contents=text,
-        config=genai_types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
-    )
-    return result.embeddings[0].values
+    return embed_one(text)
+
+
+def _serialize(vec: list[float]) -> bytes:
+    import struct
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
+def _fts_query(text: str) -> "str | None":
+    """Turn free text into a safe FTS5 query: quoted terms joined with OR."""
+    terms = re.findall(r"\w+", text)[:20]
+    return " OR ".join(f'"{t}"' for t in terms) if terms else None
+
+
+def _rrf(rankings: list[list[int]], k: int = RRF_K) -> list[int]:
+    scores: dict[int, float] = {}
+    for ranking in rankings:
+        for rank, rowid in enumerate(ranking):
+            scores[rowid] = scores.get(rowid, 0.0) + 1.0 / (k + rank + 1)
+    return [rowid for rowid, _ in sorted(scores.items(), key=lambda x: -x[1])]
 
 
 def search_content(
@@ -32,82 +46,94 @@ def search_content(
     subject: "str | None" = None,
     bloom_level: "str | None" = None,
     top_k: int = 8,
+    course: "str | None" = None,
 ) -> list[dict]:
-    """Semantic vector search over embedded chunks with optional metadata filters."""
-    from qdrant_client.models import FieldCondition, Filter, MatchValue
+    """Hybrid search: vector (sqlite-vec) and keyword (FTS5) rankings fused with RRF.
 
+    course: restrict to one course ("ncert", "ncert_hf", "neet", ...). None = all courses.
+    """
     embedding = _embed_query(query)
 
-    conditions = []
-    if grade is not None:
-        conditions.append(FieldCondition(key="grade", match=MatchValue(value=grade)))
-    if subject:
-        conditions.append(FieldCondition(key="subject", match=MatchValue(value=subject)))
-    if bloom_level:
-        conditions.append(FieldCondition(key="bloom_level", match=MatchValue(value=bloom_level)))
+    # Metadata filters, applied to both the vector table and the chunk table
+    vec_where, vec_params = [], []
+    chunk_where, chunk_params = [], []
+    for col, val, is_meta in [("course", course, True), ("grade", grade, True),
+                              ("subject", subject, True), ("bloom_level", bloom_level, True)]:
+        if val is None or val == "":
+            continue
+        vec_where.append(f"AND {col} = ?")
+        vec_params.append(val)
+        chunk_where.append(f"AND c.{col} = ?")
+        chunk_params.append(val)
 
-    qfilter = Filter(must=conditions) if conditions else None
+    with get_db() as conn:
+        vec_rows = conn.execute(
+            "SELECT rowid FROM content_vec WHERE embedding MATCH ? AND k = ? "
+            + " ".join(vec_where) + " ORDER BY distance",
+            [_serialize(embedding), CANDIDATES, *vec_params],
+        ).fetchall()
+        vector_ranking = [r[0] for r in vec_rows]
 
-    qclient = get_qdrant()
-    try:
-        result = qclient.query_points(
-            collection_name=COLLECTION_NAME,
-            query=embedding,
-            query_filter=qfilter,
-            limit=top_k,
-            with_payload=True,
-        )
-        hits = result.points
-    finally:
-        qclient.close()
+        keyword_ranking: list[int] = []
+        fts = _fts_query(query)
+        if fts:
+            kw_rows = conn.execute(
+                "SELECT f.rowid FROM content_fts f JOIN content_chunks c ON c.id = f.rowid "
+                "WHERE content_fts MATCH ? " + " ".join(chunk_where)
+                + " ORDER BY bm25(content_fts) LIMIT ?",
+                [fts, *chunk_params, CANDIDATES],
+            ).fetchall()
+            keyword_ranking = [r[0] for r in kw_rows]
 
-    results = []
-    for hit in hits:
-        p = hit.payload
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT text FROM content_chunks WHERE source_file=? AND chunk_index=?",
-                (p["source_file"], p["chunk_index"]),
-            ).fetchone()
-        full_text = row["text"] if row else p.get("text", "")
-
-        grade   = p["grade"]
-        subject = p["subject"]
-        topic   = p["topic"] or query
-
-        bloom   = p.get("bloom_level") or "understand"
-        diff    = p.get("difficulty") or "medium"
-        chapter = p["chapter"]
-
-        # Human-readable summary built from pipeline-tagged metadata — no extra API call
-        highlight = (
-            f"Grade {grade} {subject} · Chapter {chapter} · "
-            f"Topic: {topic} · {bloom.capitalize()} · {diff}"
-        )
-
-        # Pre-filled params for common follow-up actions
-        actions = {
-            "explain":       {"grade": grade, "subject": subject, "topic": topic},
-            "question":      {"grade": grade, "subject": subject, "topic": topic,
-                              "bloom_level": bloom, "difficulty": diff},
-            "learning_path": {"grade": grade, "subject": subject, "topic": topic},
+        fused = _rrf([vector_ranking, keyword_ranking])[:top_k]
+        if not fused:
+            return []
+        placeholders = ",".join("?" * len(fused))
+        rows = {
+            r["id"]: r for r in conn.execute(
+                f"SELECT id, text, grade, subject, chapter, chunk_index, bloom_level, topic, "
+                f"difficulty, source_file FROM content_chunks WHERE id IN ({placeholders})",
+                fused,
+            ).fetchall()
         }
 
+    scores = {rid: 1.0 / (RRF_K + i + 1) for i, rid in enumerate(fused)}
+    results = []
+    for rid in fused:
+        row = rows.get(rid)
+        if row is None:
+            continue
+        grade_v = row["grade"]
+        subject_v = row["subject"]
+        topic = row["topic"] or query
+        bloom = row["bloom_level"] or "understand"
+        diff = row["difficulty"] or "medium"
+        chapter = row["chapter"]
+
+        highlight = (
+            f"Grade {grade_v} {subject_v} · Chapter {chapter} · "
+            f"Topic: {topic} · {bloom.capitalize()} · {diff}"
+        )
+        actions = {
+            "explain":       {"grade": grade_v, "subject": subject_v, "topic": topic},
+            "question":      {"grade": grade_v, "subject": subject_v, "topic": topic,
+                              "bloom_level": bloom, "difficulty": diff},
+            "learning_path": {"grade": grade_v, "subject": subject_v, "topic": topic},
+        }
         results.append({
-            "score":       round(hit.score, 4),
-            "grade":       grade,
-            "subject":     subject,
+            "score":       round(scores[rid], 4),
+            "grade":       grade_v,
+            "subject":     subject_v,
             "chapter":     chapter,
-            "chunk_index": p["chunk_index"],
+            "chunk_index": row["chunk_index"],
             "bloom_level": bloom,
             "topic":       topic,
             "difficulty":  diff,
             "highlight":   highlight,
             "actions":     actions,
-            "text":        full_text,
-            "source_file": p["source_file"],
+            "text":        row["text"],
+            "source_file": row["source_file"],
         })
-
     return results
 
 

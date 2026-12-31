@@ -8,7 +8,9 @@ ncert-mcp — NCERT/CBSE Content MCP Server
   Graph tools     : get_prerequisites, get_learning_path
 
 Run:
-  python src/mcp_server.py
+  python src/mcp_server.py                          # stdio (local clients)
+  python src/mcp_server.py --transport http --port 8000   # HTTP, API key + secret required
+  Create client keys first: python src/mcp_auth.py create --name <agent>
 
 Configure in Claude Desktop (~/.config/claude/claude_desktop_config.json):
   {
@@ -17,13 +19,13 @@ Configure in Claude Desktop (~/.config/claude/claude_desktop_config.json):
         "command": "/path/to/ncert-mcp/.venv/bin/python",
         "args": ["/path/to/ncert-mcp/src/mcp_server.py"],
         "env": {
-          "GOOGLE_API_KEY": "<your Gemini API key>"
+          "OPENROUTER_API_KEY": "<your OpenRouter API key>"
         }
       }
     }
   }
 
-Each user supplies their own GOOGLE_API_KEY.
+Each user supplies their own OPENROUTER_API_KEY.
 The key is never stored in this repo — only passed at runtime via env.
 See README.md for full setup and data pipeline instructions.
 """
@@ -128,7 +130,7 @@ def tool_get_curriculum_map(grade: int, subject: str) -> str:
 @mcp.tool()
 def tool_generate_explanation(grade: int, subject: str, topic: str, language: str = "en") -> str:
     """
-    Generate a RAG-grounded explanation of a CBSE topic using Gemini 2.5 Pro.
+    Generate a RAG-grounded explanation of a CBSE topic using the configured OpenRouter model.
     Retrieves relevant NCERT chunks then generates: definition → key idea → example → summary (max 300 words).
     language: 'en' (default) or 'hi' for Hindi.
     Requires pipeline.py to have been run first.
@@ -224,5 +226,58 @@ def tool_generate_question_paper(
     return json.dumps(result, indent=2)
 
 
+def _main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="NCERT/CBSE content MCP server")
+    ap.add_argument("--transport", choices=["stdio", "http"], default="stdio",
+                    help="stdio for local clients (default); http for remote agents (requires API keys)")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8000, help="HTTP port (default 8000)")
+    args = ap.parse_args()
+
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+        return
+
+    import uvicorn
+    from mcp_auth import ApiKeyMiddleware, ensure_table
+
+    ensure_table()
+    app = ApiKeyMiddleware(mcp.streamable_http_app())
+    print(f"MCP HTTP endpoint: http://{args.host}:{args.port}/mcp  (X-API-Key and X-API-Secret required)")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+# ── Tutor Q&A (LangGraph flow) ───────────────────────────────────────────────
+
+@mcp.tool()
+def tool_answer_question(
+    question: str,
+    subject: str,
+    course: str = "cbse",
+    grade: int | None = None,
+    fallback: str = "llm",
+    resource_url: str | None = None,
+) -> str:
+    """Answer a student's question for a course (cbse, jee, neet, ssc, banking, rrb, defence).
+    Answers from the course's content when it matches; otherwise answers from general knowledge
+    (fallback="llm") or refuses (fallback="none"). grade is required for cbse. resource_url is an
+    https link to a student's image or PDF. The result's `source` and `label` say where the answer
+    came from; show them to the student."""
+    import json
+    from tools.resource_fetch import ResourceError, fetch_resource
+    from tools.tutor_graph import run_tutor
+    attachment = None
+    try:
+        if resource_url:
+            attachment = fetch_resource(resource_url)
+        result = run_tutor(question, grade, subject, course=course, fallback=fallback,
+                           attachment=attachment)
+    except ValueError as e:  # includes ResourceError
+        return json.dumps({"error": str(e)})
+    return json.dumps(result, indent=2)
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    _main()

@@ -1,7 +1,7 @@
 """
 Phase 3 — Curriculum Graph Builder
 
-Reads all distinct topics from content_chunks, calls Gemini per subject to
+Reads all distinct topics from content_chunks, calls the LLM per subject to
 identify prerequisite edges, and stores them in curriculum_edges.
 
 Run once after pipeline.py has populated the DB:
@@ -17,12 +17,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from google import genai
-from google.genai import types as genai_types
-from config import GEMINI_MODEL, GOOGLE_API_KEY
+from config import LLM_MODEL_TAG
+from llm import generate
 from db import get_db, init_db
 
-_client = genai.Client(api_key=GOOGLE_API_KEY)
 
 
 def _get_topics_by_subject() -> dict[str, list[dict]]:
@@ -50,7 +48,7 @@ def _get_topics_by_subject() -> dict[str, list[dict]]:
 
 
 def _build_edges_for_subject(subject: str, topics: list[dict]) -> list[dict]:
-    """Call Gemini to identify prerequisite edges for all topics in a subject."""
+    """Call the LLM to identify prerequisite edges for all topics in a subject."""
     if len(topics) < 2:
         return []
 
@@ -77,20 +75,13 @@ def _build_edges_for_subject(subject: str, topics: list[dict]) -> list[dict]:
         f"  confidence (float 0.0–1.0), rationale (str, one sentence)."
     )
 
-    resp = _client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            temperature=0.2,
-            response_mime_type="application/json",
-        ),
-    )
+    resp_text = generate(prompt, temperature=0.2)
 
     try:
-        data = json.loads(resp.text)
+        data = json.loads(resp_text)
         return data.get("edges", [])
     except (json.JSONDecodeError, AttributeError):
-        print(f"  Warning: could not parse Gemini response for {subject}")
+        print(f"  Warning: could not parse model response for {subject}")
         return []
 
 
@@ -133,7 +124,7 @@ def build_graph() -> None:
 
     total_inserted = 0
     for subject, topics in sorted(by_subject.items()):
-        print(f"\n{subject} ({len(topics)} topics) → calling Gemini...")
+        print(f"\n{subject} ({len(topics)} topics) → calling LLM...")
         edges = _build_edges_for_subject(subject, topics)
         inserted = _store_edges(edges)
         total_inserted += inserted

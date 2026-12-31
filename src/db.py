@@ -1,25 +1,49 @@
 """
-SQLite + Qdrant initialisation for Phase 2 pipeline.
+SQLite storage for the content pipeline: relational tables, sqlite-vec vectors,
+and FTS5 keyword index, all in data/content.db.
 
-Local dev:
-  - SQLite at data/content.db  (same schema as target PostgreSQL)
-  - Qdrant at data/qdrant/     (embedded local mode, no Docker)
+  content_chunks  one row per chunk (text and metadata); id is the join key
+  content_vec     sqlite-vec vec0 table: embedding + filterable metadata; rowid = content_chunks.id
+  content_fts     FTS5 table over chunk text; rowid = content_chunks.id
 """
 
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+import sqlite_vec
+
 from config import DATA
 
 DB_PATH = DATA / "content.db"
-QDRANT_PATH = DATA / "qdrant"
-COLLECTION_NAME = "content_chunks"
-VECTOR_DIM = 3072  # gemini-embedding-001
+VECTOR_DIM = 3072  # must equal config.EMBED_DIM
+
+
+def load_vec(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Load the sqlite-vec extension into a connection. Required for any vec0 access."""
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    return conn
+
+
+def _migrate_content_chunks() -> None:
+    """Add course and level columns to databases created before multi-course support.
+
+    Existing rows become course='ncert' with level='' (grade is still set for them).
+    New sources without a school grade store grade=0 and a level label instead.
+    """
+    with sqlite3.connect(DB_PATH) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(content_chunks)")}
+        if "course" not in cols:
+            conn.execute("ALTER TABLE content_chunks ADD COLUMN course TEXT NOT NULL DEFAULT 'ncert'")
+        if "level" not in cols:
+            conn.execute("ALTER TABLE content_chunks ADD COLUMN level TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_course ON content_chunks(course, grade, subject)")
 
 
 def init_db() -> None:
-    """Create SQLite tables and Qdrant collection if they don't exist."""
+    """Create SQLite tables, sqlite-vec and FTS5 tables if they don't exist."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     with sqlite3.connect(DB_PATH) as conn:
@@ -116,24 +140,25 @@ def init_db() -> None:
             ON user_usage(user_id, date);
         """)
 
-    # Qdrant collection
-    from qdrant_client import QdrantClient
-    from qdrant_client.models import Distance, VectorParams
+    _migrate_content_chunks()
+    _create_search_tables()
 
-    QDRANT_PATH.mkdir(parents=True, exist_ok=True)
-    qclient = QdrantClient(path=str(QDRANT_PATH))
-    existing = {c.name for c in qclient.get_collections().collections}
-    if COLLECTION_NAME not in existing:
-        qclient.create_collection(
-            collection_name=COLLECTION_NAME,
-            vectors_config=VectorParams(size=VECTOR_DIM, distance=Distance.COSINE),
+
+def _create_search_tables() -> None:
+    """Create the sqlite-vec vector table and the FTS5 keyword table (idempotent)."""
+    with sqlite3.connect(DB_PATH) as conn:
+        load_vec(conn)
+        conn.execute(
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS content_vec USING vec0("
+            f"embedding float[{VECTOR_DIM}], "
+            f"course text, subject text, grade integer, bloom_level text)"
         )
-    qclient.close()
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(text, topic)")
 
 
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = load_vec(sqlite3.connect(DB_PATH))
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -144,7 +169,3 @@ def get_db():
     finally:
         conn.close()
 
-
-def get_qdrant():
-    from qdrant_client import QdrantClient
-    return QdrantClient(path=str(QDRANT_PATH))

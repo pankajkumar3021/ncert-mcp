@@ -29,12 +29,12 @@ flowchart TD
 
     ingest["ingest.py\nDownloads PDFs from NCERT CDN"]
 
-    pipeline["pipeline.py\nchunk - Bloom-tag - embed - store\nGemini 2.5 Pro, gemini-embedding-001 3072-dim"]
+    pipeline["pipeline.py\nchunk - Bloom-tag - embed - store\nOpenRouter: qwen/qwen3.8-flash tagging, openai/text-embedding-3-large 3072-dim"]
 
     sqlite[("SQLite\ncontent.db\nmetadata + text")]
     qdrant[("Qdrant\nlocal vector index")]
 
-    cgraph["curriculum_graph.py\nBuilds prerequisite edges via Gemini\n875+ edges across 14 subjects"]
+    cgraph["curriculum_graph.py\nBuilds prerequisite edges via OpenRouter\n875+ edges across 14 subjects"]
 
     mcp["mcp_server.py\n13 MCP tools over stdio"]
 
@@ -120,7 +120,7 @@ Interactive docs: `http://localhost:8000/docs`
 ### Prerequisites
 
 - Python 3.11+
-- A [Google AI Studio](https://aistudio.google.com/apikey) API key (Gemini — free tier works for the API, paid recommended for pipeline speed)
+- An [OpenRouter](https://openrouter.ai/keys) API key. All models (tutor, tagging, generation and embeddings) are called through OpenRouter; check per-model prices before a full run.
 
 ### 1. Clone and set up
 
@@ -138,7 +138,7 @@ pip install -r requirements.txt
 
 ```bash
 cp .env.example .env
-# Edit .env and add your GOOGLE_API_KEY
+# Edit .env and add your OPENROUTER_API_KEY
 ```
 
 ### 3. Run the MCP server (with existing data)
@@ -158,7 +158,7 @@ Configure in Claude Desktop (`~/Library/Application Support/Claude/claude_deskto
       "command": "/path/to/ncert-mcp/.venv/bin/python",
       "args": ["/path/to/ncert-mcp/src/mcp_server.py"],
       "env": {
-        "GOOGLE_API_KEY": "<your key>"
+        "OPENROUTER_API_KEY": "<your key>"
       }
     }
   }
@@ -175,7 +175,7 @@ uvicorn src.api:app --reload --port 8000
 
 ## Building the data pipeline from scratch
 
-> **Time estimate:** ~90 minutes total. The pipeline calls Gemini 2.5 Pro per chapter (~35s each, 145 chapters).
+> **Time estimate:** ~90 minutes total. The pipeline calls the tagging model (`LLM_MODEL_TAG`) per chapter (timing depends on the model chosen).
 
 ### Step 1 — Ingest NCERT PDFs
 
@@ -191,7 +191,7 @@ Downloads all NCERT textbook PDFs (Grades 7–12, 9 subjects) to `data/raw/ncert
 python src/pipeline.py
 ```
 
-Reads text cache → chunks (512 tokens, 64 overlap) → tags with Gemini (Bloom's level, topic, difficulty) → embeds with `gemini-embedding-001` (3072-dim) → stores in SQLite + Qdrant.
+Reads text cache → chunks (512 tokens, 64 overlap) → tags with the LLM (Bloom's level, topic, difficulty) → embeds with `openai/text-embedding-3-large` (3072-dim) → stores in SQLite + Qdrant.
 
 Idempotent — already-processed chapters are skipped automatically.
 
@@ -201,7 +201,7 @@ Idempotent — already-processed chapters are skipped automatically.
 python src/curriculum_graph.py
 ```
 
-Calls Gemini once per subject to identify prerequisite edges between topics. Produces 800+ edges across all subjects. Safe to re-run.
+Calls the tagging model once per subject to identify prerequisite edges between topics. Produces 800+ edges across all subjects. Safe to re-run.
 
 ---
 
@@ -244,7 +244,7 @@ Pass `actions.explain` directly to `POST /explain`, `actions.question` to `POST 
 { "type": "chunk", "text": "## Photosynthesis\n\nPlants use **chlorophyll**..." }
 { "type": "done",
   "source_chunks": ["grade_7_science_ch1[4]", "..."],
-  "model_used": "gemini-2.0-flash",
+  "model_used": "qwen/qwen3.8-flash",
   "stage": "Middle",
   "mermaid_diagram": "flowchart TD\n  sunlight --> ...",
   "mermaid_caption": "Photosynthesis process"
@@ -384,8 +384,8 @@ flowchart LR
 | REST API | FastAPI + uvicorn | Async, auto-docs, streaming responses |
 | Vector DB | Qdrant (local) | No Docker needed for local dev; same API for cloud |
 | Metadata DB | SQLite | Zero install; PostgreSQL-compatible schema for prod |
-| Embeddings | `gemini-embedding-001` (3072-dim) | Best available on Gemini API |
-| Generation | `gemini-2.5-pro` | Thinking mode for tagging accuracy |
+| Embeddings | `openai/text-embedding-3-large` (3072-dim, via OpenRouter) | Dimension matches the existing vector table |
+| Generation and tagging | `qwen/qwen3.8-flash` (via OpenRouter) | Set in `config.py` (`LLM_MODEL_FAST`, `LLM_MODEL_TAG`) |
 | Schema | NCERT Grades 7–12 | 145 chapters, 14 subjects, 9,500+ distinct topics |
 
 ---
